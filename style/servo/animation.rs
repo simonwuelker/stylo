@@ -9,10 +9,19 @@
 
 use crate::Atom;
 use crate::FxHashMap;
-use crate::context::{CascadeInputs, SharedStyleContext};
+use crate::applicable_declarations::CascadePriority;
+use crate::context::SharedStyleContext;
+use crate::context::TreeCountingCaches;
 use crate::derives::*;
-use crate::dom::{OpaqueNode, TDocument, TElement, TNode};
+use crate::dom::AttributeTracker;
+use crate::dom::{OpaqueNode, TElement};
 use crate::properties::AnimationDeclarations;
+use crate::properties::KeyframeCustomPropertiesBuilder;
+use crate::properties::OwnedPropertyDeclarationId;
+use crate::properties::PropertyDeclaration;
+use crate::properties::PropertyFlags;
+use crate::properties::PropertyId;
+use crate::properties::StyleBuilder;
 use crate::properties::animated_properties::{AnimationValue, AnimationValueMap};
 use crate::properties::longhands::animation_composition::computed_value::single_value::T as AnimationComposition;
 use crate::properties::longhands::animation_direction::computed_value::single_value::T as AnimationDirection;
@@ -22,12 +31,13 @@ use crate::properties::{
     ComputedValues, Importance, LonghandId, PropertyDeclarationBlock, PropertyDeclarationId,
     PropertyDeclarationIdSet,
 };
-use crate::rule_tree::{CascadeLevel, CascadeOrigin, RuleCascadeFlags};
+use crate::rule_cache::RuleCacheConditions;
 use crate::selector_parser::PseudoElement;
 use crate::shared_lock::{Locked, SharedRwLock};
-use crate::style_resolver::StyleResolverForElement;
+use crate::stylesheets::container_rule::ContainerSizeQuery;
 use crate::stylesheets::keyframes_rule::{KeyframesAnimation, KeyframesStep, KeyframesStepValue};
-use crate::stylesheets::layer_rule::LayerOrder;
+use crate::stylist::Stylist;
+use crate::values::animated::compare_property_priority;
 use crate::values::animated::{Animate, Procedure};
 use crate::values::computed::TimingFunction;
 use crate::values::generics::easing::BeforeFlag;
@@ -128,22 +138,245 @@ pub enum KeyframesIterationState {
     Finite(f64, f64),
 }
 
-/// A temporary data structure used when calculating ComputedKeyframes for an
-/// animation. This data structure is used to collapse information for steps
-/// which may be spread across multiple keyframe declarations into a single
-/// instance per `start_percentage`.
+/// Represents a keyframe from a `@keyframes` rule after keyframes
+/// have been coalesced, logical properties have been converted to
+/// physical ones and and conflicts between declarations
+/// have been resolved according to the CSS cascade.
+///
+/// The precise way these keyframes are obtained from CSS is described in
+/// <https://drafts.csswg.org/css-animations-2/#keyframe-processing>.
 #[derive(Debug)]
-struct IntermediateComputedKeyframe {
+struct CSSKeyframe {
     declarations: PropertyDeclarationBlock,
     timing_function: Option<TimingFunction>,
     composition: Option<AnimationComposition>,
     start_percentage: f64,
 }
 
-impl IntermediateComputedKeyframe {
+/// A temporary data structure used when calculating ComputedKeyframes for an
+/// animation. This data structure is used to collapse information for steps
+/// which may be spread across multiple keyframe declarations into a single
+/// instance per `start_percentage`.
+#[derive(Debug)]
+struct KeyframeWithComputedStyle {
+    /// The animatable properties and values used for animation.
+    ///
+    /// This list does not contain duplicate declarations for the same property
+    /// and CSS variables are resolved.
+    computed_values: Vec<PropertyIdAndAnimationValue>,
+    /// A set containing all properties set by this keyframe.
+    computed_properties: PropertyDeclarationIdSet,
+    timing_function: Option<TimingFunction>,
+    composition: Option<AnimationComposition>,
+    start_percentage: f64,
+}
+
+type KeyframeProperties = Vec<PropertyValuePair>;
+
+impl KeyframeWithComputedStyle {
+    fn declares(&self, id: PropertyDeclarationId<'_>) -> bool {
+        self.computed_properties.contains(id)
+    }
+
+    fn keyframes_from_css_keyframes<E>(
+        mut css_keyframes: Vec<CSSKeyframe>,
+        element: E,
+        style: &ComputedValues,
+        stylist: &Stylist,
+    ) -> Vec<Self>
+    where
+        E: TElement,
+    {
+        let keyframes: Vec<_> = css_keyframes
+            .iter_mut()
+            .map(|css_keyframe| {
+                css_keyframe
+                    .declarations
+                    .normal_declaration_iter()
+                    .map(|declaration| {
+                        let id = match declaration.id() {
+                            PropertyDeclarationId::Longhand(longhand) => {
+                                PropertyId::NonCustom(longhand.into())
+                            },
+                            PropertyDeclarationId::Custom(custom) => {
+                                PropertyId::Custom(custom.clone())
+                            },
+                        };
+                        PropertyValuePair {
+                            id,
+                            declaration_block: PropertyDeclarationBlock::with_one(
+                                declaration.clone(),
+                                Importance::Normal,
+                            ),
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut intermediate_keyframes: Vec<_> = css_keyframes
+            .into_iter()
+            .map(|css_keyframe| KeyframeWithComputedStyle {
+                computed_values: Vec::with_capacity(css_keyframe.declarations.len()),
+                computed_properties: Default::default(),
+                timing_function: css_keyframe.timing_function,
+                composition: css_keyframe.composition,
+                start_percentage: css_keyframe.start_percentage,
+            })
+            .collect();
+
+        Self::populate_computed_values(
+            keyframes,
+            &mut intermediate_keyframes,
+            element,
+            None,
+            style,
+            stylist,
+        );
+
+        intermediate_keyframes
+    }
+
+    /// Determine computed values for properties in CSS keyframes, cascading where necessary.
+    ///
+    /// The resulting keyframe values will be written to the declaration blocks inside the `computed_keyframes` argument.
+    ///
+    /// This function is derived from the corresponding function in gecko:
+    /// <https://searchfox.org/firefox-main/rev/66c6560cd15b9503ac47ae62229c50b3bfce7ee5/servo/ports/geckolib/glue.rs#7536>
+    ///
+    /// The algorithm implemented here is specified in
+    /// <https://drafts.csswg.org/web-animations-1/#calculating-computed-keyframes>.
+    fn populate_computed_values<E>(
+        keyframes: Vec<KeyframeProperties>,
+        intermediate_keyframes: &mut [Self],
+        element: E,
+        pseudo_element: Option<PseudoElement>,
+        style: &ComputedValues,
+        stylist: &Stylist,
+    ) where
+        E: TElement,
+    {
+        debug_assert_eq!(keyframes.len(), intermediate_keyframes.len());
+        debug_assert!(
+            intermediate_keyframes
+                .iter()
+                .all(|keyframe| keyframe.computed_values.is_empty()),
+            "Should never compute keyframe values twice"
+        );
+
+        let parent_element = if pseudo_element.is_none() {
+            element.inheritance_parent()
+        } else {
+            Some(element)
+        };
+        let parent_data = parent_element
+            .as_ref()
+            .and_then(|element| element.borrow_data());
+        let parent_style = parent_data
+            .as_ref()
+            .map(|element_data| element_data.styles.primary())
+            .map(|computed_style| &**computed_style);
+
+        let device = stylist.device();
+        let mut rule_cache_conditions = RuleCacheConditions::default();
+        let mut tree_counting_caches = TreeCountingCaches::default();
+        let mut context = crate::values::computed::Context::new_for_animation(
+            StyleBuilder::for_derived_style(device, Some(&stylist), style, parent_style),
+            false,
+            stylist.quirks_mode(),
+            &mut rule_cache_conditions,
+            ContainerSizeQuery::for_element(element, parent_style, pseudo_element.is_some()),
+            &element,
+            &mut tree_counting_caches,
+        );
+        let restriction = pseudo_element.map_or(PropertyFlags::empty(), |pseudo| {
+            pseudo.property_restriction()
+        });
+        let mut attribute_tracker = AttributeTracker::new(&element);
+
+        for (mut keyframe_properties, intermediate_keyframe) in
+            keyframes.into_iter().zip(intermediate_keyframes)
+        {
+            keyframe_properties.sort_by(|a, b| compare_property_priority(&a.id, &b.id));
+
+            // Resolve the values of custom properties inside the keyframe rule. These are stored
+            // as substition rules inside the context.
+            // FIXME (bug 1883255): This is pretty much a hack. Instead, the AnimatedValue should be
+            // better integrated in the cascade.
+            {
+                let mut builder = KeyframeCustomPropertiesBuilder::new(
+                    &stylist,
+                    &mut context,
+                    style.custom_properties().clone(),
+                );
+                let priority = CascadePriority::same_tree_author_normal_at_root_layer();
+                for property_declaration in keyframe_properties.iter() {
+                    let PropertyId::Custom(_) = property_declaration.id else {
+                        // Custom properties are guaranteed to sort earlier, so by now we've seen
+                        // all of them.
+                        break;
+                    };
+
+                    for declaration in property_declaration
+                        .declaration_block
+                        .normal_declaration_iter()
+                    {
+                        if let PropertyDeclaration::Custom(declaration) = declaration {
+                            builder.cascade(&mut context, declaration, priority);
+                        }
+                    }
+                }
+                builder.build(&mut context, &mut attribute_tracker);
+            };
+
+            for property in keyframe_properties.iter() {
+                let mut maybe_append_animation_value =
+                    |property_id: OwnedPropertyDeclarationId, value: Option<AnimationValue>| {
+                        debug_assert!(!property_id.is_logical());
+                        debug_assert!(property_id.as_borrowed().is_animatable());
+
+                        // Skip restricted properties
+                        if !restriction.is_empty()
+                            && !property_id.as_borrowed().flags().contains(restriction)
+                        {
+                            return;
+                        }
+
+                        if intermediate_keyframe
+                            .computed_properties
+                            .contains(property_id.as_borrowed())
+                        {
+                            return;
+                        }
+                        intermediate_keyframe
+                            .computed_properties
+                            .insert(property_id.as_borrowed());
+
+                        intermediate_keyframe
+                            .computed_values
+                            .push(PropertyIdAndAnimationValue {
+                                id: property_id,
+                                value,
+                            });
+                    };
+
+                let iter = property.declaration_block.to_animation_value_iter(
+                    &mut context,
+                    style,
+                    device.default_computed_values(),
+                );
+
+                for value in iter {
+                    maybe_append_animation_value(value.id().to_owned(), Some(value.clone()));
+                }
+            }
+        }
+    }
+}
+
+impl CSSKeyframe {
     fn new(start_percentage: f64) -> Self {
-        IntermediateComputedKeyframe {
-            declarations: PropertyDeclarationBlock::new(),
+        Self {
+            declarations: Default::default(),
             timing_function: None,
             composition: None,
             start_percentage,
@@ -152,7 +385,7 @@ impl IntermediateComputedKeyframe {
 
     /// Walk through all keyframe declarations and combine all declarations with the
     /// same `start_percentage` into individual `IntermediateComputedKeyframe`s.
-    fn generate_for_keyframes(
+    fn generate_for_css_keyframes(
         animation: &KeyframesAnimation,
         context: &SharedStyleContext,
         base_style: &ComputedValues,
@@ -161,25 +394,25 @@ impl IntermediateComputedKeyframe {
             return vec![];
         }
 
-        let mut intermediate_steps: Vec<Self> = Vec::with_capacity(animation.steps.len());
-        let mut current_step = IntermediateComputedKeyframe::new(0.);
+        let mut processed_keyframes: Vec<Self> = Vec::with_capacity(animation.steps.len());
+        let mut current_step = CSSKeyframe::new(0.);
         for step in animation.steps.iter() {
             let start_percentage = step.start_offset.percentage.0 as f64;
             if start_percentage != current_step.start_percentage {
-                let new_step = IntermediateComputedKeyframe::new(start_percentage);
-                intermediate_steps.push(std::mem::replace(&mut current_step, new_step));
+                let new_step = CSSKeyframe::new(start_percentage);
+                processed_keyframes.push(std::mem::replace(&mut current_step, new_step));
             }
 
             current_step.update_from_step(step, context, base_style);
         }
-        intermediate_steps.push(current_step);
+        processed_keyframes.push(current_step);
 
         // We should always have a first and a last step, even if these are just
         // generated by KeyframesStepValue::ComputedValues.
-        debug_assert!(intermediate_steps.first().unwrap().start_percentage == 0.);
-        debug_assert!(intermediate_steps.last().unwrap().start_percentage == 1.);
+        debug_assert!(processed_keyframes.first().unwrap().start_percentage == 0.);
+        debug_assert!(processed_keyframes.last().unwrap().start_percentage == 1.);
 
-        intermediate_steps
+        processed_keyframes
     }
 
     fn update_from_step(
@@ -220,53 +453,13 @@ impl IntermediateComputedKeyframe {
                 }
             }
 
+            // Combine keyframes under the rules of the cascade
+            // (Step 2.3.1 of https://drafts.csswg.org/css-animations-2/#keyframe-processing)
             self.declarations.push(
                 declaration.to_physical(base_style.writing_mode),
                 Importance::Normal,
             );
         }
-    }
-
-    fn resolve_style<E>(
-        self,
-        element: E,
-        context: &SharedStyleContext,
-        base_style: &Arc<ComputedValues>,
-        resolver: &mut StyleResolverForElement<E>,
-    ) -> Arc<ComputedValues>
-    where
-        E: TElement,
-    {
-        if !self.declarations.any_normal() {
-            return base_style.clone();
-        }
-
-        let document = element.as_node().owner_doc();
-        let locked_block = Arc::new(document.shared_lock().wrap(self.declarations));
-        let mut important_rules_changed = false;
-        let rule_node = base_style.rules().clone();
-        let new_node = context.stylist.rule_tree().update_rule_at_level(
-            CascadeLevel::new(CascadeOrigin::Animations),
-            LayerOrder::root(),
-            Some(locked_block.borrow_arc()),
-            &rule_node,
-            &context.guards,
-            &mut important_rules_changed,
-        );
-
-        if new_node.is_none() {
-            return base_style.clone();
-        }
-
-        let inputs = CascadeInputs {
-            rules: new_node,
-            visited_rules: base_style.visited_rules().cloned(),
-            flags: base_style.flags.for_cascade_inputs(),
-            included_cascade_flags: RuleCascadeFlags::empty(),
-        };
-        resolver
-            .cascade_style_and_visited_with_default_parents(inputs)
-            .0
     }
 }
 
@@ -415,14 +608,13 @@ impl Animation {
     }
 }
 impl ComputedKeyframe {
-    fn generate_for_keyframes<E>(
+    fn generate_for_css_keyframes<E>(
         element: E,
         animation: &KeyframesAnimation,
         context: &SharedStyleContext,
         base_style: &Arc<ComputedValues>,
         default_timing_function: TimingFunction,
         default_composition: AnimationComposition,
-        resolver: &mut StyleResolverForElement<E>,
         animating_properties: PropertyDeclarationIdSet,
         number_of_animating_properties: usize,
     ) -> Box<[Self]>
@@ -437,8 +629,14 @@ impl ComputedKeyframe {
             })
             .collect();
 
-        let intermediate_steps =
-            IntermediateComputedKeyframe::generate_for_keyframes(animation, context, base_style);
+        let css_keyframes = CSSKeyframe::generate_for_css_keyframes(animation, context, base_style);
+        let keyframes_with_computed_styles =
+            KeyframeWithComputedStyle::keyframes_from_css_keyframes(
+                css_keyframes,
+                element,
+                base_style,
+                &context.stylist,
+            );
 
         // Used while iterating over the keyframes to, for each property, remember the most recent and
         // next keyframe that declares the property. That avoids a quadratic number of traversals per
@@ -446,18 +644,18 @@ impl ComputedKeyframe {
         let mut keyframe_offset_caches: Vec<KeyframeOffsetCacheForProperty> =
             vec![Default::default(); number_of_animating_properties];
 
-        let mut computed_steps: Vec<Self> = Vec::with_capacity(intermediate_steps.len());
-        let mut remaining_steps = intermediate_steps.into_iter();
+        let mut computed_steps: Vec<Self> =
+            Vec::with_capacity(keyframes_with_computed_styles.len());
+        let mut remaining_steps = keyframes_with_computed_styles.into_iter();
         let mut step_index = 0;
         while let Some(step) = remaining_steps.next() {
             let start_percentage = step.start_percentage;
-            let properties_changed_in_step = step.declarations.property_ids().clone();
+            let properties_changed_in_step = &step.computed_properties;
             let timing_function = step
                 .timing_function
                 .clone()
                 .unwrap_or_else(|| default_timing_function.clone());
             let composition = step.composition.unwrap_or(default_composition);
-            let step_style = step.resolve_style(element, context, base_style, resolver);
 
             let values: Box<[_]> = {
                 // For each property that is animating, pull the value from the resolved
@@ -469,16 +667,21 @@ impl ComputedKeyframe {
                         let keyframe_offset_cache = &mut keyframe_offset_caches[property_index];
                         if properties_changed_in_step.contains(property_declaration) {
                             keyframe_offset_cache.last_keyframe_that_defined_property = step_index;
-                            let animation_value = AnimationValue::from_computed_values(
-                                property_declaration,
-                                &step_style,
-                            )
-                            .unwrap();
-                            let animation_value = composite_animation_value(
-                                &animation_values_from_style[property_index],
-                                animation_value,
-                                composition,
-                            );
+                            let animation_value = step
+                                .computed_values
+                                .iter()
+                                .find(|value| property_declaration == value.id.as_borrowed())
+                                .unwrap()
+                                .value
+                                .clone()
+                                .map(|animation_value| {
+                                    composite_animation_value(
+                                        &animation_values_from_style[property_index],
+                                        animation_value,
+                                        composition,
+                                    )
+                                })
+                                .unwrap_or(animation_values_from_style[property_index].clone());
                             return AnimationValueOrReference::AnimationValue(animation_value);
                         }
 
@@ -508,9 +711,7 @@ impl ComputedKeyframe {
                                 let relative_offset = remaining_steps
                                     .as_slice()
                                     .iter()
-                                    .position(|step| {
-                                        step.declarations.contains(property_declaration)
-                                    })
+                                    .position(|step| step.declares(property_declaration))
                                     .unwrap_or(remaining_steps.as_slice().len() - 1);
                                 let absolute_offset = step_index + 1 + relative_offset;
 
@@ -1290,7 +1491,6 @@ impl ElementAnimationSet {
         element: E,
         context: &SharedStyleContext,
         new_style: &Arc<ComputedValues>,
-        resolver: &mut StyleResolverForElement<E>,
     ) where
         E: TElement,
     {
@@ -1300,7 +1500,7 @@ impl ElementAnimationSet {
             }
         }
 
-        maybe_start_animations(element, &context, &new_style, self, resolver);
+        maybe_start_animations(element, &context, &new_style, self);
     }
 
     /// Update our transitions given a new style, canceling or starting new animations
@@ -1675,7 +1875,7 @@ impl DocumentAnimationSet {
             .map_or(false, |set| set.has_active_transition())
     }
 
-    /// Return whether or not the provided node has active CSS animations or transitions 
+    /// Return whether or not the provided node has active CSS animations or transitions
     pub fn has_active_animations_or_transitions(&self, key: &AnimationSetKey) -> bool {
         self.sets
             .read()
@@ -1814,7 +2014,6 @@ pub fn maybe_start_animations<E>(
     context: &SharedStyleContext,
     new_style: &Arc<ComputedValues>,
     animation_state: &mut ElementAnimationSet,
-    resolver: &mut StyleResolverForElement<E>,
 ) where
     E: TElement,
 {
@@ -1881,14 +2080,13 @@ pub fn maybe_start_animations<E>(
             }
         }
 
-        let computed_steps = ComputedKeyframe::generate_for_keyframes(
+        let computed_steps = ComputedKeyframe::generate_for_css_keyframes(
             element,
             &keyframe_animation,
             context,
             new_style,
             style.animation_timing_function_mod(i),
             style.animation_composition_mod(i),
-            resolver,
             animating_properties,
             number_of_animating_properties,
         );
@@ -1930,4 +2128,22 @@ pub fn maybe_start_animations<E>(
 
         animation_state.animations.push(new_animation);
     }
+}
+
+#[derive(Debug)]
+struct PropertyValuePair {
+    /// The ID of the property being declared.
+    id: PropertyId,
+    /// The value of the declaration. If the property is a shorthand
+    /// then the block holds multiple values for the corresponding longhands.
+    ///
+    /// Note that animations from CSS expand their shorthands before they construct
+    /// [PropertyValuePair]s.
+    declaration_block: PropertyDeclarationBlock,
+}
+
+#[derive(Debug)]
+struct PropertyIdAndAnimationValue {
+    id: OwnedPropertyDeclarationId,
+    value: Option<AnimationValue>,
 }

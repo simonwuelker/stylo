@@ -751,18 +751,10 @@ trait PrivateMatchMethods: TElement {
         // for all the keyframes. We only want to do this if we think that there's a
         // chance that the animations really changed.
         if needs_animations_update {
-            let mut resolver = StyleResolverForElement::new(
-                *self,
-                context,
-                RuleInclusion::All,
-                PseudoElementResolution::IfApplicable,
-            );
-
             animation_set.update_animations_for_new_style::<Self>(
                 *self,
                 &shared_context,
                 &new_values,
-                &mut resolver,
             );
         }
 
